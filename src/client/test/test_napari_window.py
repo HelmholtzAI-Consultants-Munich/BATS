@@ -127,3 +127,71 @@ def test_on_add_to_curated_button_clicked(napari_window, monkeypatch):
     assert not os.path.exists("uncur_data_path/cat_seg.tiff")
     assert os.path.exists("cur_data_path/cat.png")
     assert os.path.exists("cur_data_path/cat_seg.tiff")
+
+
+def _stub_sam_model(monkeypatch, ready: bool):
+    """Avoid starting the SAM worker (which would download the model) in tests."""
+    from bats_client.utils.ai_assistance.sam_controller import SAMController
+
+    monkeypatch.setattr(SAMController, "initialize", lambda self, **callbacks: True)
+    monkeypatch.setattr(SAMController, "is_ready", property(lambda self: ready))
+
+
+def test_assisted_labelling_waits_until_sam_model_is_ready(napari_window, monkeypatch):
+    _stub_sam_model(monkeypatch, ready=False)
+
+    napari_window.toggle_button.setChecked(True)
+
+    # While the model downloads/loads: status shown, prompting locked, no prompt layers yet
+    assert not napari_window.sam_status_label.isHidden()
+    assert all(not b.isEnabled() for b in napari_window.prompting_group.buttons())
+    assert "box-prompts" not in napari_window.viewer.layers
+
+    mb = 1024 * 1024
+    napari_window._on_sam_download_progress(20 * mb, 40 * mb)
+    assert "50%" in napari_window.sam_status_label.text()
+    assert "20/40 MB" in napari_window.sam_status_label.text()
+
+    napari_window._on_sam_download_progress(40 * mb, 40 * mb)
+    assert napari_window.sam_status_label.text() == "Loading SAM model…"
+
+    # Model ready: status hidden, prompting unlocked and box prompts set up
+    _stub_sam_model(monkeypatch, ready=True)
+    napari_window._on_sam_model_ready()
+    assert napari_window.sam_status_label.isHidden()
+    assert all(b.isEnabled() for b in napari_window.prompting_group.buttons())
+    assert "box-prompts" in napari_window.viewer.layers
+
+
+def test_sam_model_ready_after_toggle_off_does_not_enable_prompts(napari_window, monkeypatch):
+    _stub_sam_model(monkeypatch, ready=False)
+    napari_window.toggle_button.setChecked(True)
+    napari_window.toggle_button.setChecked(False)
+    assert napari_window.sam_status_label.isHidden()
+
+    # Progress/ready signals arriving later must not re-enable anything
+    napari_window._on_sam_download_progress(1, 2)
+    assert napari_window.sam_status_label.isHidden()
+    _stub_sam_model(monkeypatch, ready=True)
+    napari_window._on_sam_model_ready()
+    assert "box-prompts" not in napari_window.viewer.layers
+
+
+def test_sam_model_failure_resets_toggle_and_warns(napari_window, monkeypatch):
+    _stub_sam_model(monkeypatch, ready=False)
+    warnings = []
+    monkeypatch.setattr(
+        napari_window,
+        "create_warning_box",
+        lambda message_text, message_title: warnings.append(message_text),
+    )
+
+    napari_window.toggle_button.setChecked(True)
+    napari_window._on_sam_model_failed("Failed to download checkpoint: network down")
+
+    assert not napari_window.toggle_button.isChecked()
+    assert napari_window.toggle_button.text() == "OFF"
+    assert napari_window.sam_controller is None  # next toggle retries from scratch
+    assert napari_window.sam_status_label.isHidden()
+    assert all(b.isEnabled() for b in napari_window.prompting_group.buttons())
+    assert len(warnings) == 1 and "network down" in warnings[0]

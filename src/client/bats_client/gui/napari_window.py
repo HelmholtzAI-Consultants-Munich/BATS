@@ -133,9 +133,17 @@ class NapariWindow(MyWidget):
         )
         self.toggle_button.setToolTip(self._sam_tooltip)
 
+        # Status shown while the SAM model is downloaded/loaded (hidden otherwise)
+        self.sam_status_label = QLabel()
+        self.sam_status_label.setStyleSheet(
+            "color: #D1D2D4; font-size: 11px; font-style: italic; background-color: transparent;"
+        )
+        self.sam_status_label.setVisible(False)
+
         left_layout = QHBoxLayout()
         left_layout.addWidget(toggle_label)
         left_layout.addWidget(self.toggle_button)
+        left_layout.addWidget(self.sam_status_label)
         left_layout.addStretch()
 
         # Right side: Prompting radio buttons
@@ -423,6 +431,7 @@ class NapariWindow(MyWidget):
         Triggered when the user toggles the Assisted labelling mode ON or OFF.
         """
         if not checked:
+            self._set_sam_loading(False)
             if self.sam_controller:
                 self.sam_controller.disable()
             try:
@@ -438,13 +447,28 @@ class NapariWindow(MyWidget):
             self.sam_controller = SAMController(self.viewer, self.app)
             needs_image_set = True
         
-        if not self.sam_controller.initialize():
+        if not self.sam_controller.initialize(
+            on_download_progress=self._on_sam_download_progress,
+            on_ready=self._on_sam_model_ready,
+            on_failed=self._on_sam_model_failed,
+        ):
             self.toggle_button.setChecked(False)
             return
         
         if needs_image_set:
             self.sam_controller.set_image()
         
+        # The model may still be downloading/loading in the worker thread (first use can take
+        # minutes). Don't create prompt layers yet: prompts drawn now would be silently dropped.
+        # Prompting is enabled in _on_sam_model_ready once the model is available.
+        if not self.sam_controller.is_ready:
+            self._set_sam_loading(True, "Preparing SAM model…")
+            return
+
+        self._enable_sam_prompting()
+
+    def _enable_sam_prompting(self) -> None:
+        """Create the prompt layers and key bindings for the selected prompting mode."""
         def bind_viewer_keys():
             try:
                 self.viewer.bind_key('Enter', lambda v: self.sam_controller.accept_masks(), overwrite=True)
@@ -454,6 +478,57 @@ class NapariWindow(MyWidget):
         
         mode = self.prompting_group.checkedId()
         self.sam_controller.enable(mode, bind_viewer_keys)
+
+    def _set_sam_loading(self, loading: bool, text: str = "") -> None:
+        """Show/hide the SAM status text and lock the prompting options while the model loads."""
+        self.sam_status_label.setText(text)
+        self.sam_status_label.setVisible(loading)
+        for button in self.prompting_group.buttons():
+            button.setEnabled(not loading)
+
+    def _on_sam_download_progress(self, downloaded: int, total: int) -> None:
+        """Update the status text while the SAM checkpoint downloads (first use only)."""
+        if not self.toggle_button.isChecked():
+            return
+        downloaded_mb = downloaded / (1024 * 1024)
+        if total > 0:
+            if downloaded >= total:
+                text = "Loading SAM model…"
+            else:
+                percent = int(downloaded * 100 / total)
+                text = (
+                    f"Downloading SAM model (first use only)… {percent}% "
+                    f"({downloaded_mb:.0f}/{total / (1024 * 1024):.0f} MB)"
+                )
+        else:
+            text = f"Downloading SAM model (first use only)… {downloaded_mb:.0f} MB"
+        self._set_sam_loading(True, text)
+
+    def _on_sam_model_ready(self) -> None:
+        """SAM model is loaded: unlock prompting and enable it if the toggle is still on."""
+        self._set_sam_loading(False)
+        if self.sam_controller and self.toggle_button.isChecked():
+            self._enable_sam_prompting()
+
+    def _on_sam_model_failed(self, error: str) -> None:
+        """SAM model could not be downloaded/loaded: tell the user and reset so they can retry."""
+        was_enabled = self.toggle_button.isChecked()
+        self._set_sam_loading(False)
+        if self.sam_controller:
+            self.sam_controller.stop()
+            self.sam_controller = None
+        self.toggle_button.blockSignals(True)
+        self.toggle_button.setChecked(False)
+        self.toggle_button.setText("OFF")
+        self.toggle_button.blockSignals(False)
+        if not was_enabled:
+            return  # user already switched assisted labelling off, no need to interrupt them
+        message_text = (
+            "Assisted labelling could not be started because the SAM model failed to load.\n"
+            f"Details: {error}\n\n"
+            "Please check your internet connection and turn assisted labelling on again to retry."
+        )
+        _ = self.create_warning_box(message_text, message_title="Warning")
 
     def on_prompting_mode_changed(self, _id: int) -> None:
         """
@@ -558,6 +633,7 @@ class NapariWindow(MyWidget):
             self.toggle_button.blockSignals(True)
             self.toggle_button.setChecked(False)
             self.toggle_button.blockSignals(False)
+            self._set_sam_loading(False)
         
         for lname in ("box-prompts", "point-prompts", "sam-preview"):
             if lname in self.viewer.layers:

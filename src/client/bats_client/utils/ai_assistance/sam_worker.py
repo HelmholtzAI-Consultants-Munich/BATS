@@ -27,6 +27,9 @@ class SAMInferenceWorker(QThread):
     mask_ready = pyqtSignal(np.ndarray, float, str)  # mask, confidence, token
     error_occurred = pyqtSignal(str)
     embedding_computed = pyqtSignal()  # Signal when embedding is ready
+    download_progress = pyqtSignal(int, int)  # downloaded bytes, total bytes (0 if unknown)
+    model_ready = pyqtSignal()  # Signal when the predictor is loaded and prompts can be sent
+    model_failed = pyqtSignal(str)  # Signal when the predictor could not be initialized
     
     def __init__(
         self,
@@ -61,6 +64,7 @@ class SAMInferenceWorker(QThread):
         self.original_shape: Optional[Tuple[int, int]] = None
         self.image_id: Optional[str] = None
         self.embedding_ready = False
+        self.is_model_ready = False
         
         # Control flags
         self._should_stop = False
@@ -106,8 +110,10 @@ class SAMInferenceWorker(QThread):
             device = self.model_manager.get_device()
             self.device = device
             
-            # Get checkpoint path
-            checkpoint_path = self.model_manager.get_checkpoint_path(model_type)
+            # Get checkpoint path (downloads on first use and reports progress to the UI)
+            checkpoint_path = self.model_manager.get_checkpoint_path(
+                model_type, progress_callback=self.download_progress.emit
+            )
             
             # Load model
             sam = sam_model_registry[model_type](checkpoint=str(checkpoint_path))
@@ -119,8 +125,12 @@ class SAMInferenceWorker(QThread):
             # Apply PyTorch optimizations
             self._apply_pytorch_optimizations(device)
             
+            self.is_model_ready = True
+            self.model_ready.emit()
+
         except Exception as e:
             self.error_occurred.emit(f"Failed to initialize SAM predictor: {str(e)}")
+            self.model_failed.emit(str(e))
             raise
     
     def _apply_pytorch_optimizations(self, device: str):
