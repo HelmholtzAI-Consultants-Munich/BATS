@@ -8,9 +8,14 @@ and manages checkpoint downloads.
 import os
 import torch
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 import urllib.request
 from urllib.error import URLError
+
+# Called with (downloaded_bytes, total_bytes); total_bytes is 0 if the server does not report a size.
+ProgressCallback = Callable[[int, int], None]
+
+_DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 
 class SAMModelManager:
@@ -87,23 +92,44 @@ class SAMModelManager:
             return "sam_mobilesam.pt"
         return f"sam_{model_type}.pth"
     
-    def get_checkpoint_path(self, model_type: str) -> Path:
-        """Get checkpoint file path (download if needed)."""
+    def is_checkpoint_available(self, model_type: str) -> bool:
+        """Return True if the checkpoint for model_type is already in the cache (no download needed)."""
+        return (self.cache_dir / self._get_checkpoint_filename(model_type)).exists()
+
+    def get_checkpoint_path(
+        self, model_type: str, progress_callback: Optional[ProgressCallback] = None
+    ) -> Path:
+        """
+        Get checkpoint file path (download if needed).
+
+        Args:
+            model_type: Model type ("vit_b", "mobilesam")
+            progress_callback: Optional callable(downloaded_bytes, total_bytes),
+                only called if the checkpoint has to be downloaded
+        """
         checkpoint_name = self._get_checkpoint_filename(model_type)
         checkpoint_path = self.cache_dir / checkpoint_name
         
         if not checkpoint_path.exists():
             # Download checkpoint
-            checkpoint_path = self.download_checkpoint(model_type)
+            checkpoint_path = self.download_checkpoint(model_type, progress_callback=progress_callback)
         
         return checkpoint_path
     
-    def download_checkpoint(self, model_type: str) -> Path:
+    def download_checkpoint(
+        self, model_type: str, progress_callback: Optional[ProgressCallback] = None
+    ) -> Path:
         """
         Download model checkpoint.
         
+        The file is first written to "<name>.part" and only renamed to its final
+        name once the download is complete, so an interrupted download never
+        leaves a truncated checkpoint that would be picked up on the next start.
+
         Args:
             model_type: Model type ("vit_b", "mobilesam")
+            progress_callback: Optional callable(downloaded_bytes, total_bytes),
+                called after every chunk; total_bytes is 0 if the size is unknown
         
         Returns:
             Path to downloaded checkpoint file
@@ -118,11 +144,26 @@ class SAMModelManager:
         url = self.CHECKPOINTS[model_type]["url"]
         checkpoint_name = self._get_checkpoint_filename(model_type)
         checkpoint_path = self.cache_dir / checkpoint_name
+        partial_path = checkpoint_path.with_name(checkpoint_name + ".part")
         
         print(f"Downloading {model_type} checkpoint from {url}...")
         try:
-            urllib.request.urlretrieve(url, checkpoint_path)
-        except URLError as e:
+            with urllib.request.urlopen(url) as response, open(partial_path, "wb") as out_file:
+                total = int(response.headers.get("Content-Length") or 0)
+                downloaded = 0
+                if progress_callback is not None:
+                    progress_callback(downloaded, total)
+                while True:
+                    chunk = response.read(_DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    out_file.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_callback is not None:
+                        progress_callback(downloaded, total)
+            os.replace(partial_path, checkpoint_path)
+        except (URLError, OSError) as e:
+            partial_path.unlink(missing_ok=True)
             raise URLError(f"Failed to download checkpoint: {e}")
         
         print(f"Checkpoint downloaded to {checkpoint_path}")

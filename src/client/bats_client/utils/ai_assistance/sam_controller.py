@@ -56,8 +56,28 @@ class SAMController:
             None
         )
     
-    def initialize(self) -> bool:
-        """Lazy initialize SAM components. Returns True if successful."""
+    @property
+    def is_ready(self) -> bool:
+        """True once the SAM model is downloaded/loaded and prompts can be processed."""
+        return self.sam_worker is not None and self.sam_worker.is_model_ready
+
+    def initialize(
+        self,
+        on_download_progress: Optional[Callable[[int, int], None]] = None,
+        on_ready: Optional[Callable[[], None]] = None,
+        on_failed: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Lazy initialize SAM components. Returns True if successful.
+
+        Loading the model (and downloading the checkpoint on first use) happens
+        in the worker thread. The optional callbacks are connected before the
+        thread starts, so no status update can be missed:
+
+        Args:
+            on_download_progress: Called with (downloaded_bytes, total_bytes) while the checkpoint downloads
+            on_ready: Called once the model is loaded and prompts can be sent
+            on_failed: Called with an error message if the model could not be loaded
+        """
         if self._initialized:
             return True
         
@@ -68,6 +88,12 @@ class SAMController:
             self.sam_worker.mask_ready.connect(self._on_mask_ready)
             self.sam_worker.error_occurred.connect(lambda msg: None)
             self.sam_worker.embedding_computed.connect(lambda: None)
+            if on_download_progress is not None:
+                self.sam_worker.download_progress.connect(on_download_progress)
+            if on_ready is not None:
+                self.sam_worker.model_ready.connect(on_ready)
+            if on_failed is not None:
+                self.sam_worker.model_failed.connect(on_failed)
             
             self.sam_worker.start()
             self._initialized = True
