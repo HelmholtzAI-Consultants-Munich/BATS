@@ -36,6 +36,16 @@ def test_get_unique_objects(sample_data):
     assert unique_objects == [1, 2, 3]
 
 
+def test_get_unique_objects_without_background():
+    # every pixel belongs to an object, so no value may be dropped as background
+    instance_mask = np.array([[1, 2], [2, 1]])
+    assert Compute4Mask.get_unique_objects(instance_mask) == [1, 2]
+    # both objects consist of two diagonal pixels, i.e. two connected components each
+    assert Compute4Mask.assert_connected_objects(instance_mask) == (True, [1, 2])
+    class_mask = np.array([[1, 1], [2, 2]])
+    assert Compute4Mask.assert_num_classes(np.stack([instance_mask, class_mask]), 1)
+
+
 def test_get_contours(sample_data):
     instance_mask, _ = sample_data
     contour_mask = Compute4Mask.get_contours(instance_mask)

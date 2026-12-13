@@ -224,10 +224,11 @@ class Compute4Mask:
 
         :param active_mask: The mask array.
         :type active_mask: numpy.ndarray
-        :return: A list of unique object labels.
+        :return: A list of unique object labels, excluding the background (0).
         :rtype: list
         """
-        return list(np.unique(active_mask)[1:])
+        unique_objects = np.unique(active_mask)
+        return list(unique_objects[unique_objects != 0])
 
     @staticmethod
     def assert_connected_objects(mask: np.ndarray) -> tuple:
