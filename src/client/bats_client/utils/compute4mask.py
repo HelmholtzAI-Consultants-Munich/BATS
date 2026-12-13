@@ -2,7 +2,7 @@ from typing import List
 import numpy as np
 from skimage.measure import find_contours, label
 from skimage.draw import polygon_perimeter
-from scipy.ndimage import label as labelnd, binary_fill_holes
+from scipy.ndimage import label as labelnd, binary_fill_holes, find_objects
 
 class Compute4Mask:
     """
@@ -56,11 +56,14 @@ class Compute4Mask:
         instance_ids = Compute4Mask.get_unique_objects(
             instance_mask
         )  # get object instance labels ignoring background
+        # pad by one pixel so that contours are closed exactly as they would be on the full image
+        object_slices = Compute4Mask._object_slices(instance_mask, pad=1)
         contour_mask = np.zeros_like(instance_mask)
         for instance_id in instance_ids:
-            # get a binary mask only of object
-            single_obj_mask = np.zeros_like(instance_mask)
-            single_obj_mask[instance_mask == instance_id] = 1
+            # get a binary mask only of object, cropped to its bounding box
+            obj_slice = object_slices[instance_id]
+            single_obj_mask = np.zeros_like(instance_mask[obj_slice])
+            single_obj_mask[instance_mask[obj_slice] == instance_id] = 1
             try:
                 # compute contours for mask
                 contours = find_contours(single_obj_mask, contours_level)
@@ -72,6 +75,8 @@ class Compute4Mask:
                     )
                 else:
                     contour = contours[0]
+                # shift back to full image coordinates
+                contour = contour + [obj_slice[0].start, obj_slice[1].start]
                 # and draw onto contours mask
                 rr, cc = polygon_perimeter(
                     contour[:, 0], contour[:, 1], contour_mask.shape
@@ -94,11 +99,16 @@ class Compute4Mask:
         """
         labels_mask_with_contours = labels_mask.copy()
         instance_ids = Compute4Mask.get_unique_objects(instance_mask)
+        object_slices = Compute4Mask._object_slices(instance_mask)
 
         for instance_id in instance_ids:
-            
+            obj_slice = object_slices[instance_id]
+            # views of the masks cropped to the bounding box of this instance
+            labels_crop = labels_mask[obj_slice]
+            labels_crop_with_contours = labels_mask_with_contours[obj_slice]
+
             # Binary mask for this instance
-            instance_binary = (instance_mask == instance_id)
+            instance_binary = (instance_mask[obj_slice] == instance_id)
     
             # Label connected components within this instance
             single_instance_labeled = label(instance_binary, connectivity=1)
@@ -108,7 +118,7 @@ class Compute4Mask:
             for i in range(1, num_components + 1):
                 component_mask = single_instance_labeled == i
                 # get unique class ids where the object is present
-                class_vals, counts = np.unique(labels_mask[component_mask], return_counts=True)
+                class_vals, counts = np.unique(labels_crop[component_mask], return_counts=True)
                 # Skip if no class assigned
                 if len(class_vals) == 0: continue
                 # and take the class id which is most heavily represented
@@ -116,7 +126,7 @@ class Compute4Mask:
                 # ignore background=0 if dominant
                 if class_id==0: continue
                 # make sure instance mask and class mask match
-                labels_mask_with_contours[component_mask] = class_id   
+                labels_crop_with_contours[component_mask] = class_id
 
         return labels_mask_with_contours
 
@@ -178,32 +188,33 @@ class Compute4Mask:
         :rtype: numpy.ndarray
         """
         new_labels_mask = np.zeros_like(labels_mask, dtype=labels_mask.dtype)
-        for instance_id in np.unique(instance_mask):
-            where_instance = np.where(instance_mask == instance_id)
-            # if the label is background skip
-            if instance_id == 0:
-                continue
+        object_slices = Compute4Mask._object_slices(instance_mask)
+        original_object_slices = Compute4Mask._object_slices(original_instance_mask)
+        for instance_id, obj_slice in object_slices.items():
+            where_instance = instance_mask[obj_slice] == instance_id
+            new_labels_crop = new_labels_mask[obj_slice]
             # if the label is a newly added object, add with the same id to the labels mask
             # this is an indication to the user that this object needs to be assigned a class
-            elif instance_id not in old_instances:
-                new_labels_mask[where_instance] = -1 #instance_id
+            if instance_id not in old_instances:
+                new_labels_crop[where_instance] = -1 #instance_id
             else:
-                where_instance_orig = np.where(original_instance_mask == instance_id)
                 # if the locations of the instance haven't changed, means object wasn't changed, do nothing
-                num_classes = np.unique(labels_mask[where_instance])
+                num_classes = np.unique(labels_mask[obj_slice][where_instance])
                 # if area was erased and object retains same class
                 if len(num_classes) == 1:
-                    new_labels_mask[where_instance] = num_classes[0]
+                    new_labels_crop[where_instance] = num_classes[0]
                 # area was added where there is background or other class
                 else:
+                    orig_slice = original_object_slices[instance_id]
+                    where_instance_orig = original_instance_mask[orig_slice] == instance_id
                     old_class_id, counts = np.unique(
-                        labels_mask[where_instance_orig], return_counts=True
+                        labels_mask[orig_slice][where_instance_orig], return_counts=True
                     )
                     # assert len(old_class_id)==1
                     # old_class_id = old_class_id[0]
                     # and take the class id which is most heavily represented
                     old_class_id = old_class_id[np.argmax(counts)]
-                    new_labels_mask[where_instance] = old_class_id
+                    new_labels_crop[where_instance] = old_class_id
 
         return new_labels_mask
 
@@ -213,10 +224,11 @@ class Compute4Mask:
 
         :param active_mask: The mask array.
         :type active_mask: numpy.ndarray
-        :return: A list of unique object labels.
+        :return: A list of unique object labels, excluding the background (0).
         :rtype: list
         """
-        return list(np.unique(active_mask)[1:])
+        unique_objects = np.unique(active_mask)
+        return list(unique_objects[unique_objects != 0])
 
     @staticmethod
     def assert_connected_objects(mask: np.ndarray) -> tuple:
@@ -237,9 +249,11 @@ class Compute4Mask:
         if mask.ndim>2: instance_mask = mask[0]
         else: instance_mask = mask
         instance_ids = Compute4Mask.get_unique_objects(instance_mask)
+        object_slices = Compute4Mask._object_slices(instance_mask)
         for instance_id in instance_ids:
+            obj_slice = object_slices[instance_id]
             # check if there are more than one objects (connected components) with same instance_id
-            if np.unique(label(instance_mask == instance_id, connectivity=1)).shape[0] > 2:
+            if np.unique(label(instance_mask[obj_slice] == instance_id, connectivity=1)).shape[0] > 2:
                 user_annot_error = True
                 faulty_ids_annot.append(instance_id)
         return (
@@ -248,12 +262,26 @@ class Compute4Mask:
         )
     
     @staticmethod
-    def _per_label_masks(instance_mask: np.ndarray,):
-        """Yield (label_id, binary_mask) for each nonzero label."""
-        for instance_id in np.unique(instance_mask):
-            if instance_id == 0:
-                continue  # skip background
-            yield instance_id, instance_mask == instance_id
+    def _object_slices(instance_mask: np.ndarray, pad: int = 0) -> dict:
+        """Return the bounding box of each object in the instance mask, so that per-object
+        computations only need to look at a small crop instead of the whole image.
+
+        :param instance_mask: The instance mask array (non-negative integer labels, 0 is background).
+        :type instance_mask: numpy.ndarray
+        :param pad: Number of pixels by which each bounding box is grown on every side (clipped at the image border).
+        :type pad: int
+        :return: A dict mapping each instance id to a tuple of slices.
+        :rtype: dict
+        """
+        object_slices = {}
+        for instance_id, obj_slice in enumerate(find_objects(instance_mask), start=1):
+            if obj_slice is None:
+                continue  # label not present in the mask
+            # keep the id in the dtype of the mask, as np.unique would return it
+            object_slices[instance_mask.dtype.type(instance_id)] = tuple(
+                slice(max(s.start - pad, 0), s.stop + pad) for s in obj_slice
+            )
+        return object_slices
 
     @staticmethod
     def assert_filled_objects(mask: np.ndarray,):
@@ -278,12 +306,16 @@ class Compute4Mask:
         if mask.ndim>2: instance_mask = mask[0]
         else: instance_mask = mask
         
-        for instance_id, bin_mask in Compute4Mask._per_label_masks(instance_mask):
+        for instance_id, obj_slice in Compute4Mask._object_slices(instance_mask).items():
+            # binary mask of the object cropped to its bounding box; background outside the box
+            # is always connected to the image border, so the crop finds exactly the same holes
+            bin_mask = instance_mask[obj_slice] == instance_id
             filled = binary_fill_holes(bin_mask)
             holes = filled & ~bin_mask
             if np.any(holes):
                 has_holes = True
-                hole_masks[instance_id] = holes
+                hole_masks[instance_id] = np.zeros(instance_mask.shape, dtype=bool)
+                hole_masks[instance_id][obj_slice] = holes
 
         return has_holes, hole_masks
 
